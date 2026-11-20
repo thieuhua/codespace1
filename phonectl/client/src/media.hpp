@@ -57,8 +57,7 @@ class AudioOutput {
     AVChannelLayout inputLayout_{};
     int inputRate_{},inputFormat_{-1};
     std::mutex mutex_;
-    std::deque<float> samples_;
-    bool buffering_{true},everPlayed_{};
+    AudioBuffer buffer_;
     std::atomic<unsigned> underruns_{};
     std::atomic<uint32_t> bufferedMs_{};
     std::atomic<double> targetMs_{40};

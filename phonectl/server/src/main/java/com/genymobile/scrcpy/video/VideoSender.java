@@ -103,6 +103,10 @@ public final class VideoSender {
             long time = now();
             if (feedback != null) {
                 feedback.applyPolicy(policy, time);
+                String transition = feedback.transition(time);
+                if (transition != null) {
+                    Ln.i(transition);
+                }
                 String stats = feedback.stats(time);
                 if (stats != null) {
                     Ln.i(stats);

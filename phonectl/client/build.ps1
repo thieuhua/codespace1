@@ -58,7 +58,12 @@ try {
                 $source = Join-Path $bin $dll
                 if (Test-Path -LiteralPath $source) {
                     $destination = Join-Path $build $dll
-                    Copy-Item -LiteralPath $source -Destination $destination
+                    # Skip identical DLLs: a running client keeps them locked, and copying over them would fail the build.
+                    $current = Get-Item -LiteralPath $destination -ErrorAction SilentlyContinue
+                    $origin = Get-Item -LiteralPath $source
+                    if ($null -eq $current -or $current.Length -ne $origin.Length -or $current.LastWriteTimeUtc -ne $origin.LastWriteTimeUtc) {
+                        Copy-Item -LiteralPath $source -Destination $destination
+                    }
                     ++$copied
                     $pending.Enqueue($destination)
                 } elseif (!(Test-Path -LiteralPath (Join-Path $env:WINDIR "System32\$dll")) -and $dll -notmatch '^(api-ms-|ext-ms-)') {

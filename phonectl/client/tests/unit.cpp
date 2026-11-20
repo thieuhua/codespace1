@@ -80,8 +80,41 @@ int main() {
         noisy.underrun(7000); require(noisy.target(7000)==60,"underrun raises target");
         require(noisy.target(27000)==40,"underrun boost decays");
         require(JitterTarget::compensation(10,100)>0,"low buffer stretches audio");
-        require(JitterTarget::compensation(500,40)==-960,"high buffer rate cap");
+        require(JitterTarget::compensation(500,40)==-1920,"high buffer rate cap");
+        require(JitterTarget::compensation(0,300)==1920,"low buffer rate cap");
         require(JitterTarget::compensation(42,40)==0,"deadband");
+        require(std::abs(JitterTarget::compensation(60,40))<1920,"correction tapers near target");
+        // Real-time arrivals and 10ms playback steps, using the resampler's
+        // output/input ratio (distance / (distance - delta)). No samples dropped.
+        double buffered=663;
+        for(int i=0;i<2000;++i) {
+            int delta=JitterTarget::compensation(buffered,122);
+            buffered+=10.0*48000/(48000-delta)-10;
+            if(i==499) require(buffered<475,"drain at least 188ms in five seconds");
+        }
+        require(buffered>=122 && buffered<130,"converge to target within twenty seconds");
+
+        AudioBuffer audio;
+        std::vector<float> queued(663*96);
+        for(size_t i=0;i<queued.size();++i) queued[i]=float(i+1);
+        audio.push(queued);
+        std::vector<float> played(10*96);
+        require(!audio.read(played,122),"startup playback available");
+        require(played.front()==float((663-122)*96+1) && audio.bufferedMs()==112,"startup trims oldest 541ms before playback");
+        audio.push(std::vector<float>(500*96,7));
+        require(!audio.read(played,122) && audio.bufferedMs()==602,"steady playback never drops excess audio");
+        audio.restartPlayback();
+        require(!audio.read(played,122) && audio.bufferedMs()==112 && played.front()==7,"device reopen trims again");
+        std::vector<float> drain(200*96);
+        require(audio.read(drain,122) && audio.bufferedMs()==0,"underrun inserts silence and rebuffers");
+        require(drain.back()==0,"underrun silence");
+        audio.push(std::vector<float>(200*96,9));
+        require(!audio.read(played,122) && audio.bufferedMs()==190,"rebuffer after underrun does not trim during steady state");
+        AudioBuffer waiting;
+        waiting.push(std::vector<float>(20*96,3));
+        require(!waiting.read(played,40) && played.front()==0 && waiting.bufferedMs()==20,"wait silently for startup target");
+        waiting.push(std::vector<float>(30*96,4));
+        require(!waiting.read(played,40) && played.front()==3 && waiting.bufferedMs()==30,"trim starts only when target is reached");
 
         auto r=letterbox(1000,1000,1080,1920);
         require(r.w==562 && r.h==1000 && r.x==219,"portrait letterbox");

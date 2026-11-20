@@ -204,10 +204,7 @@ public:
         if(window_) SDL_DestroyWindow(window_);
     }
     int run() {
-        video_.connect(options_.port);
-        video_.receiveTimeout(10000);
-        if(video_.read(1)[0]!=0) throw ProtocolError("invalid dummy byte");
-        video_.receiveTimeout(0);
+        video_.connectVideo(options_.port);
         if(options_.audio) audio_.connect(options_.port);
         if(options_.control) control_.connect(options_.port);
         log_.write("connected video"+std::string(options_.audio?"/audio":"")+(options_.control?"/control":""));

@@ -124,6 +124,17 @@ static void streamSmoke(const std::string& exe,const std::filesystem::path& dir,
     auto log=dir/(hevc?"smoke-hevc.log":"smoke-h264.log");
     std::ofstream(log,std::ios::trunc).close();
     Process process(exe,"--port "+std::to_string(listener.port)+" --turn-screen-off --title phonectl-loopback --log \""+log.string()+"\"");
+    if(!hevc) {
+        double last=0;
+        for(int i=0;i<3;++i) {
+            Peer notReady(listener.accept());
+            double date=nowMs();
+            if(i) require(date-last>=90,"video retries must wait 100ms");
+            last=date;
+            // Relay accepts locally but the not-yet-listening server returns EOF.
+            ::shutdown(notReady.value,SD_BOTH);
+        }
+    }
     Peer video(listener.accept()); video.timeouts(); video.send(Bytes{0});
     Peer audio(listener.accept()); audio.timeouts(); Peer control(listener.accept()); control.timeouts();
     require(control.read(2)==Bytes{10,0},"SET_DISPLAY_POWER off handshake");
@@ -157,6 +168,32 @@ static void streamSmoke(const std::string& exe,const std::filesystem::path& dir,
     require(contains(log,"window closed"),"window close log missing");
     std::cout<<"PASS: "<<(hevc?"H265":"H264")<<" loopback, fragmented meta/config/media, Opus, ACK offsets/audio, rotation, control, close=0\n";
 }
+static void retryLimitSmoke() {
+    Listener listener;
+    std::string failure;
+    double started=nowMs();
+    std::jthread client([&]{
+        try { Socket socket; socket.connectVideo(listener.port); }
+        catch(const std::exception& e) { failure=e.what(); }
+    });
+    for(int i=0;i<100;++i) {
+        Peer notReady(listener.accept());
+        ::shutdown(notReady.value,SD_BOTH);
+    }
+    client.join();
+    require(failure.find("after 100 attempts")!=std::string::npos,"video retry must fail after exactly 100 attempts");
+    require(nowMs()-started>=9800,"exhausted retries must be spaced 100ms apart");
+    std::cout<<"PASS: first-socket EOF retries stop after 100 attempts, 100ms apart\n";
+}
+static void invalidDummySmoke(const std::string& exe,const std::filesystem::path& dir) {
+    Listener listener;
+    auto log=dir/"smoke-dummy.log";
+    std::ofstream(log,std::ios::trunc).close();
+    Process process(exe,"--port "+std::to_string(listener.port)+" --no-audio --no-control --log \""+log.string()+"\"");
+    Peer video(listener.accept()); video.send(Bytes{1});
+    require(process.exitCode()!=0 && contains(log,"invalid dummy byte"),"invalid dummy must fail immediately without retry");
+    std::cout<<"PASS: invalid dummy fails without retry\n";
+}
 static void failureSmoke(const std::string& exe,const std::filesystem::path& dir,bool malformed) {
     Listener listener; auto log=dir/(malformed?"smoke-protocol.log":"smoke-disconnect.log");
     std::ofstream(log,std::ios::trunc).close();
@@ -188,6 +225,8 @@ int main(int argc,char** argv) {
         SetEnvironmentVariableA("SDL_RENDER_DRIVER",nullptr);
         streamSmoke(exe.string(),exe.parent_path(),true);
         failureSmoke(exe.string(),exe.parent_path(),false); failureSmoke(exe.string(),exe.parent_path(),true);
+        retryLimitSmoke();
+        invalidDummySmoke(exe.string(),exe.parent_path());
         return 0;
     } catch(const std::exception& e) { std::cerr<<"FAIL: "<<e.what()<<"\n"; return 1; }
 }

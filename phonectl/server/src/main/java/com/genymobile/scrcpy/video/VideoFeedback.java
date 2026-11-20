@@ -15,6 +15,7 @@ public final class VideoFeedback {
     }
 
     public static final long TIMEOUT_MS = 2000;
+    private static final long WARMUP_MS = 1000;
     private static final int WINDOW = 9;
     private static final int MAX_RECORDS = 4096;
 
@@ -38,11 +39,15 @@ public final class VideoFeedback {
     private long writingEnd;
     private long received;
     private long lastAck;
+    private long sampleAfter;
+    private long flightStarted;
     private long ackCount;
     private long audioBufferMs;
     private long sampleVersion;
     private long appliedVersion;
     private long lastLog;
+    private enum State { ACTIVE, FALLBACK, DISABLED }
+    private State loggedState = State.FALLBACK;
 
     public VideoFeedback(long now) {
         lastLog = now;
@@ -70,9 +75,11 @@ public final class VideoFeedback {
             disable();
             return false;
         }
-        if (!active(now)) {
-            delayCount = 0;
-            delayIndex = 0;
+        if (!acknowledged || now - lastAck >= TIMEOUT_MS) {
+            clearDelays();
+        }
+        if (!acknowledged) {
+            sampleAfter = now + WARMUP_MS;
         }
         received = next;
         audioBufferMs = buffer.getInt(12) & 0xffffffffL;
@@ -82,7 +89,11 @@ public final class VideoFeedback {
         long delay = -1;
         while (!packets.isEmpty() && packets.peekFirst().end <= received) {
             Written packet = packets.removeFirst();
-            delay = Math.max(delay, Math.max(0, now - packet.time));
+            // Client codec/device startup is not network congestion. Filter by
+            // write time, even if the ACK arrives well after the warmup ends.
+            if (packet.time >= sampleAfter) {
+                delay = Math.max(delay, Math.max(0, now - packet.time));
+            }
         }
         if (delay >= 0) {
             addDelay(delay);
@@ -97,18 +108,30 @@ public final class VideoFeedback {
         ++sampleVersion;
     }
 
+    private void clearDelays() {
+        delayCount = 0;
+        delayIndex = 0;
+        appliedVersion = sampleVersion;
+    }
+
     /** One writer only. Reservation makes ACK validation safe across a completing write. */
     public synchronized void beginWrite(int bytes) {
         writingEnd = written + bytes;
     }
 
     public synchronized void completeWrite(long now) {
+        boolean wasEmpty = inFlightBytes() == 0;
         written = writingEnd;
+        if (wasEmpty && inFlightBytes() > 0) {
+            flightStarted = now;
+        }
         if (disabled) {
             return;
         }
         if (acknowledged && received >= written) {
-            addDelay(Math.max(0, lastAck - now));
+            if (now >= sampleAfter) {
+                addDelay(Math.max(0, lastAck - now));
+            }
         } else {
             if (packets.size() == MAX_RECORDS) {
                 packets.removeFirst(); // Bound memory even for a stock client that never ACKs.
@@ -137,11 +160,13 @@ public final class VideoFeedback {
     public synchronized void disable() {
         disabled = true;
         packets.clear();
-        delayCount = 0;
+        clearDelays();
     }
 
     public synchronized boolean active(long now) {
-        return !disabled && acknowledged && now - lastAck < TIMEOUT_MS;
+        // A still screen needs no ACKs. When transmission resumes, give the
+        // first newly outstanding bytes their own full feedback timeout.
+        return !disabled && acknowledged && (inFlightBytes() == 0 || now - Math.max(lastAck, flightStarted) < TIMEOUT_MS);
     }
 
     public synchronized long inFlightBytes() {
@@ -162,10 +187,20 @@ public final class VideoFeedback {
     }
 
     public synchronized void applyPolicy(CongestionPolicy policy, long now) {
-        if (active(now) && sampleVersion != appliedVersion) {
+        if (active(now) && delayCount > 0 && sampleVersion != appliedVersion) {
             appliedVersion = sampleVersion;
             policy.onDeliveryDelay(medianDelayMs(), now);
         }
+    }
+
+    /** Caller logs state changes independently of the periodic numerical summary. */
+    public synchronized String transition(long now) {
+        State state = disabled ? State.DISABLED : active(now) ? State.ACTIVE : State.FALLBACK;
+        if (state == loggedState) {
+            return null;
+        }
+        loggedState = state;
+        return "video ACK " + (state == State.ACTIVE ? "active" : state == State.DISABLED ? "disabled" : "fallback");
     }
 
     /** Caller sends the returned summary to Ln.i. Never more than once per five seconds. */
@@ -174,7 +209,7 @@ public final class VideoFeedback {
             return null;
         }
         lastLog = now;
-        return "video ACK " + (active(now) ? "active" : disabled ? "disabled" : "fallback") + ": count=" + ackCount
+        return "video ACK stats: count=" + ackCount
                 + " received=" + received + " written=" + written + " in-flight=" + inFlightBytes()
                 + " median=" + medianDelayMs() + "ms audio-buffer=" + audioBufferMs + "ms";
     }

@@ -133,14 +133,8 @@ void AudioOutput::callback(void* userdata,Uint8* stream,int len) {
     std::memset(stream,0,size_t(len));
     auto* out=reinterpret_cast<float*>(stream); size_t wanted=size_t(len)/sizeof(float);
     std::lock_guard lock(self.mutex_);
-    if(self.buffering_) {
-        if(self.samples_.size()<size_t(self.targetMs_.load()*96)) return;
-        self.buffering_=false; self.everPlayed_=true;
-    }
-    size_t count=std::min(wanted,self.samples_.size());
-    for(size_t i=0;i<count;++i) { out[i]=self.samples_.front(); self.samples_.pop_front(); }
-    self.bufferedMs_=uint32_t(self.samples_.size()/96);
-    if(count<wanted && self.everPlayed_) { self.buffering_=true; ++self.underruns_; }
+    if(self.buffer_.read(std::span<float>(out,wanted),self.targetMs_)) ++self.underruns_;
+    self.bufferedMs_=uint32_t(self.buffer_.bufferedMs());
 }
 void AudioOutput::arrival(double date,double pts) {
     jitter_.observe(date,pts);
@@ -158,6 +152,7 @@ void AudioOutput::push(const AVFrame& frame) {
         requested.channels=2; requested.samples=512; requested.callback=callback; requested.userdata=this;
         device_=SDL_OpenAudioDevice(nullptr,0,&requested,&obtained,0);
         if(!device_) throw std::runtime_error(std::string("open SDL audio: ")+SDL_GetError());
+        { std::lock_guard lock(mutex_); buffer_.restartPlayback(); }
         SDL_PauseAudioDevice(device_,0);
         log_.write("audio: opened 48000Hz stereo float output");
     }
@@ -176,7 +171,7 @@ void AudioOutput::push(const AVFrame& frame) {
     int count=swr_convert(swr_,&dest,capacity,const_cast<const uint8_t**>(frame.extended_data),frame.nb_samples);
     check(count,"resample audio");
     std::lock_guard lock(mutex_);
-    samples_.insert(samples_.end(),output.begin(),output.begin()+count*2);
-    bufferedMs_=uint32_t(samples_.size()/96);
+    buffer_.push(std::span<const float>(output.data(),size_t(count)*2));
+    bufferedMs_=uint32_t(buffer_.bufferedMs());
 }
 }

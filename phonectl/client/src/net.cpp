@@ -1,6 +1,8 @@
 #include "net.hpp"
 #include <ws2tcpip.h>
 #include <algorithm>
+#include <thread>
+#include <chrono>
 
 namespace phone {
 static std::runtime_error netError(const char* operation) {
@@ -8,8 +10,13 @@ static std::runtime_error netError(const char* operation) {
 }
 Winsock::Winsock() { WSADATA data{}; if (WSAStartup(MAKEWORD(2,2),&data)) throw std::runtime_error("WSAStartup failed"); }
 Winsock::~Winsock() { WSACleanup(); }
-Socket::~Socket() { if(valid()) closesocket(socket_); }
+Socket::~Socket() { close(); }
+void Socket::close() {
+    if(valid()) closesocket(socket_);
+    socket_=INVALID_SOCKET;
+}
 void Socket::connect(uint16_t port) {
+    close(); stopped_=false;
     socket_=::socket(AF_INET,SOCK_STREAM,IPPROTO_TCP);
     if(!valid()) throw netError("socket");
     u_long nonblock=1;
@@ -30,6 +37,24 @@ void Socket::connect(uint16_t port) {
     DWORD sendTimeout=2000;
     setsockopt(socket_,SOL_SOCKET,SO_SNDTIMEO,reinterpret_cast<const char*>(&sendTimeout),sizeof(sendTimeout));
     receiveTimeout(0);
+}
+void Socket::connectVideo(uint16_t port) {
+    for(int attempt=0;attempt<100;++attempt) {
+        uint8_t dummy;
+        try {
+            connect(port);
+            receiveTimeout(10000);
+            dummy=read(1)[0];
+        } catch(const std::runtime_error& e) {
+            close();
+            if(attempt==99) throw std::runtime_error(std::string("video connection failed after 100 attempts: ")+e.what());
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            continue;
+        }
+        if(dummy!=0) throw ProtocolError("invalid dummy byte");
+        receiveTimeout(0);
+        return;
+    }
 }
 void Socket::shutdown() const { stopped_=true; if(valid()) ::shutdown(socket_,SD_BOTH); }
 void Socket::receiveTimeout(unsigned ms) const {

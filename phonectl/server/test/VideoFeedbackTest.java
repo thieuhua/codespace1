@@ -60,19 +60,24 @@ public final class VideoFeedbackTest {
                 check(feedback.inFlightBytes() == 200, "ACK offset excludes dummy");
                 check(feedback.accept(ack(200, 55), 70), "complete cumulative ACK");
                 check(feedback.inFlightBytes() == 0, "all headers and payload acknowledged");
-                check(feedback.medianDelayMs() == 60, "oldest newly delivered packet delay");
+                check(feedback.medianDelayMs() == 0, "startup metadata does not contribute delay");
+                clock[0] = 1070;
+                output.write(new byte[112]);
+                feedback.accept(ack(312, 55), 1130);
+                check(feedback.medianDelayMs() == 60, "post-warmup packet delay");
             } catch (IOException e) {
                 throw new AssertionError(e);
             }
         });
         run("partial packet ACK only retires completed offsets; budget uses current bitrate", () -> {
             VideoFeedback feedback = new VideoFeedback(0);
-            written(feedback, 64, 10);
-            written(feedback, 100, 20);
-            check(feedback.accept(ack(100, 0), 60), "partial packet offset is legal");
+            feedback.accept(ack(0, 0), 0);
+            written(feedback, 64, 1010);
+            written(feedback, 100, 1020);
+            check(feedback.accept(ack(100, 0), 1060), "partial packet offset is legal");
             check(feedback.inFlightBytes() == 64, "cumulative byte difference");
             check(feedback.medianDelayMs() == 50, "only offset 64 retired");
-            check(feedback.canWrite(60, 64) && !feedback.canWrite(60, 63), "inclusive gate boundary");
+            check(feedback.canWrite(1060, 64) && !feedback.canWrite(1060, 63), "inclusive gate boundary");
             CongestionPolicy policy = new CongestionPolicy(32, 65536, 100, 8_000_000, 1_000_000, 0, s -> { });
             check(policy.feedbackBudgetBytes() == 100000, "bits to bytes and ms to seconds");
             policy.onDeliveryDelay(101, 100);
@@ -99,27 +104,86 @@ public final class VideoFeedbackTest {
         });
         run("sliding median resists a single delayed ACK and forgets samples after silence", () -> {
             VideoFeedback feedback = new VideoFeedback(0);
+            feedback.accept(ack(0, 0), 0);
             for (int i = 0; i < 10; ++i) {
-                long start = i * 1000L;
+                long start = (i + 1) * 1000L;
                 written(feedback, 100, start);
                 check(feedback.accept(ack((i + 1) * 100, 0), start + (i == 9 ? 900 : 50)), "ACK");
             }
             check(feedback.medianDelayMs() == 50, "outlier filtered");
-            written(feedback, 100, 13000);
-            feedback.accept(ack(1100, 0), 13350);
+            written(feedback, 100, 14000);
+            feedback.accept(ack(1100, 0), 14350);
             check(feedback.medianDelayMs() == 350, "stale window reset");
         });
         run("ACK median drives policy once per new sample, then releases on timeout", () -> {
             VideoFeedback feedback = new VideoFeedback(0);
             CongestionPolicy policy = new CongestionPolicy(32, 65536, 100, 8_000_000, 1_000_000, 0, s -> { });
-            written(feedback, 100, 0);
-            feedback.accept(ack(100, 0), 101);
-            feedback.applyPolicy(policy, 101);
+            feedback.accept(ack(0, 0), 0);
+            written(feedback, 100, 1000);
+            feedback.accept(ack(100, 0), 1101);
+            feedback.applyPolicy(policy, 1101);
             check(policy.getBitrate() == 5_600_000, "delivery delay lowers rate");
-            feedback.applyPolicy(policy, 1000);
+            feedback.applyPolicy(policy, 1150);
             check(policy.getBitrate() == 5_600_000, "same sample not applied twice");
-            feedback.applyPolicy(policy, 2101);
+            written(feedback, 100, 1200);
+            feedback.applyPolicy(policy, 3200);
+            check(!feedback.active(3200), "outstanding bytes time out");
             check(policy.getBitrate() == 5_600_000, "stale sample ignored");
+        });
+        run("startup delay samples are filtered by write time through first ACK plus 1s", () -> {
+            VideoFeedback feedback = new VideoFeedback(0);
+            CongestionPolicy policy = new CongestionPolicy(32, 65536, 100, 8_000_000, 1_000_000, 0, s -> { });
+            written(feedback, 100, 0);
+            feedback.accept(ack(100, 0), 1090);
+            feedback.applyPolicy(policy, 1090);
+            check(feedback.active(1090) && feedback.medianDelayMs() == 0, "first ACK activates gating without startup sample");
+            check(policy.getBitrate() == 8_000_000, "false 1090ms delay must not lower bitrate");
+            written(feedback, 100, 2089);
+            feedback.accept(ack(200, 0), 2200);
+            check(feedback.medianDelayMs() == 0, "late ACK still ignores a write before cutoff");
+            written(feedback, 100, 2200);
+            written(feedback, 100, 2230);
+            feedback.accept(ack(400, 0), 2360);
+            check(feedback.medianDelayMs() == 160, "oldest eligible packet per ACK");
+            feedback.applyPolicy(policy, 2360);
+            check(policy.getBitrate() == 5_600_000, "eligible congestion sample applies normally");
+        });
+        run("mixed startup and eligible writes only measure eligible delivery", () -> {
+            VideoFeedback feedback = new VideoFeedback(0);
+            written(feedback, 100, 0);
+            feedback.accept(ack(0, 0), 100);
+            written(feedback, 100, 1099);
+            written(feedback, 100, 1100);
+            written(feedback, 100, 1120);
+            feedback.accept(ack(400, 0), 1150);
+            check(feedback.inFlightBytes() == 0 && feedback.medianDelayMs() == 50, "retire all offsets but omit old delay samples");
+        });
+        run("idle screen stays active and resumed traffic gets a full timeout; transitions log once", () -> {
+            VideoFeedback feedback = new VideoFeedback(0);
+            check(feedback.transition(0) == null, "initial fallback is not a transition");
+            written(feedback, 100, 10);
+            feedback.accept(ack(100, 0), 20);
+            check("video ACK active".equals(feedback.transition(20)), "activation logged immediately");
+            check(feedback.active(10000) && feedback.transition(10000) == null, "idle does not lose feedback");
+            written(feedback, 100, 10000);
+            check(feedback.active(11999) && !feedback.active(12000), "timeout starts with resumed in-flight bytes");
+            check("video ACK fallback".equals(feedback.transition(12000)), "fallback logged immediately");
+            check(feedback.transition(12001) == null, "fallback logged only once");
+            feedback.accept(ack(200, 0), 12010);
+            check("video ACK active".equals(feedback.transition(12010)), "ACK restores active transition");
+            check(feedback.transition(12011) == null, "active logged only once");
+            String stats = feedback.stats(12011);
+            check(stats != null && !stats.contains("active") && !stats.contains("fallback"), "periodic stats do not repeat transitions");
+            feedback.disable();
+            check("video ACK disabled".equals(feedback.transition(12012)) && feedback.transition(12013) == null,
+                    "disabled transition logged once");
+        });
+        run("ACK progress renews timeout while bytes remain outstanding", () -> {
+            VideoFeedback feedback = new VideoFeedback(0);
+            feedback.accept(ack(0, 0), 0);
+            written(feedback, 1000, 10);
+            feedback.accept(ack(500, 0), 1900);
+            check(feedback.active(3899) && !feedback.active(3900), "timeout follows most recent ACK while busy");
         });
         run("malformed records permanently disable feedback and release gate", () -> {
             for (int kind = 0; kind < 7; ++kind) {
@@ -148,6 +212,13 @@ public final class VideoFeedbackTest {
             feedback.completeWrite(11);
             check(feedback.active(11) && feedback.inFlightBytes() == 0, "early ACK retained");
             check(feedback.medianDelayMs() == 0, "no negative delivery delay");
+            feedback.beginWrite(100);
+            feedback.accept(ack(200, 0), 1010);
+            feedback.completeWrite(1011);
+            check(feedback.inFlightBytes() == 0 && feedback.medianDelayMs() == 0, "eligible early ACK is clamped to zero");
+            written(feedback, 100, 1020);
+            feedback.accept(ack(300, 0), 1070);
+            check(feedback.medianDelayMs() == 50, "post-warmup race sample participates in median");
         });
         run("bounded accounting for stock client, duplicate ACK, unsigned audio and 5s log throttle", () -> {
             VideoFeedback feedback = new VideoFeedback(0);
@@ -164,7 +235,8 @@ public final class VideoFeedbackTest {
         });
         // Fragmented and coalesced stream records, with time sampled only AFTER the full record is read.
         VideoFeedback feedback = new VideoFeedback(0);
-        written(feedback, 0x01020304, 10);
+        feedback.accept(ack(0, 0), 0);
+        written(feedback, 0x01020304, 1010);
         byte[] pair = ByteBuffer.allocate(32).put(ack(0x01020304, 0x01020304)).put(ack(0x01020304, 0)).array();
         InputStream fragmented = new ByteArrayInputStream(pair) {
             @Override
@@ -172,16 +244,16 @@ public final class VideoFeedbackTest {
                 return super.read(data, offset, Math.min(length, 1));
             }
         };
-        check(feedback.readAck(fragmented, () -> 60), "fragmented first ACK");
+        check(feedback.readAck(fragmented, () -> 1060), "fragmented first ACK");
         check(feedback.medianDelayMs() == 50, "clock after record read");
-        check(feedback.readAck(fragmented, () -> 70), "coalesced second ACK");
+        check(feedback.readAck(fragmented, () -> 1070), "coalesced second ACK");
         try {
-            feedback.readAck(new ByteArrayInputStream(new byte[15]), () -> 80);
+            feedback.readAck(new ByteArrayInputStream(new byte[15]), () -> 1080);
             throw new AssertionError("truncated record accepted");
         } catch (EOFException expected) {
             feedback.disable(); // Reader handles EOF/I/O failure without closing the video transport.
         }
-        check(feedback.canWrite(80, 0), "EOF releases gating");
+        check(feedback.canWrite(1080, 0), "EOF releases gating");
         System.out.println("PASS fragmented/coalesced big-endian ACK parser and truncated EOF");
         System.out.println("VideoFeedbackTest: " + (passed + 1) + " passed");
     }
