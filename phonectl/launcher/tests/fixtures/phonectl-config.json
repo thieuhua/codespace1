@@ -1,0 +1,6 @@
+{
+  "serial": "PHONE123",
+  "client": "phonectl",
+  "transport": "lan",
+  "scrcpyArgs": ["--video-codec=h265", "--video-bit-rate", "8M", "--max-size=1920", "--max-fps", "59.94", "--audio-bit-rate=128K", "-w", "-S", "--no-audio"]
+}

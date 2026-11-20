@@ -11,6 +11,7 @@ public final class VideoSender {
     private final CongestionPolicy policy;
     private final Runnable diagnostics;
     private final BacklogProbe backlog;
+    private final VideoFeedback feedback;
     private final Runnable onFailure;
     private final Thread thread;
     private volatile IOException failure;
@@ -23,10 +24,16 @@ public final class VideoSender {
     }
 
     public VideoSender(OutputStream output, CongestionPolicy policy, Runnable diagnostics, BacklogProbe backlog, Runnable onFailure) {
+        this(output, policy, diagnostics, backlog, null, onFailure);
+    }
+
+    public VideoSender(OutputStream output, CongestionPolicy policy, Runnable diagnostics, BacklogProbe backlog, VideoFeedback feedback,
+            Runnable onFailure) {
         this.output = output;
         this.policy = policy;
         this.diagnostics = diagnostics;
         this.backlog = backlog;
+        this.feedback = feedback;
         this.onFailure = onFailure;
         thread = new Thread(this::send, "video-sender");
     }
@@ -54,6 +61,9 @@ public final class VideoSender {
                 // Do not hand more data to the kernel while it still holds old video: packets then age in the policy queue,
                 // where stale frames can still be dropped, instead of in the TCP send buffer, where they cannot.
                 waitForKernel();
+                if (closed) {
+                    return;
+                }
                 CongestionPolicy.Packet packet;
                 synchronized (this) {
                     packet = policy.poll(now());
@@ -90,6 +100,18 @@ public final class VideoSender {
             backlog.setUnsentLimit(limit);
         }
         while (!closed) {
+            long time = now();
+            if (feedback != null) {
+                feedback.applyPolicy(policy, time);
+                String stats = feedback.stats(time);
+                if (stats != null) {
+                    Ln.i(stats);
+                }
+                if (!feedback.canWrite(time, policy.feedbackBudgetBytes())) {
+                    Thread.sleep(4);
+                    continue;
+                }
+            }
             int unsent = backlog.unsentBytes();
             if (unsent < 0 || unsent <= policy.kernelBudgetBytes()) {
                 return;

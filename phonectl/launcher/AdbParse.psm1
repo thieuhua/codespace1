@@ -73,7 +73,87 @@ function Merge-PhoneCtlConfig {
     } elseif ($merged['transport'] -isnot [string] -or $merged['transport'] -cnotin @('lan', 'adb')) {
         throw 'Expected transport to be "lan" or "adb".'
     }
+    if (-not $merged.Contains('client')) {
+        $merged['client'] = 'scrcpy'
+    } elseif ($merged['client'] -isnot [string] -or $merged['client'] -cnotin @('scrcpy', 'phonectl')) {
+        throw 'Expected client to be "scrcpy" or "phonectl".'
+    }
     return [pscustomobject]$merged
+}
+
+function ConvertTo-PhoneCtlClientOptions {
+    [CmdletBinding()]
+    param([string[]]$ScrcpyArgs = @())
+
+    # These names are server Options.java keys, not scrcpy CLI spellings.
+    $options = [ordered]@{ tunnel_forward = 'true'; stay_awake = 'true' }
+    $clientArgs = @('--turn-screen-off') # Same defaults as the scrcpy launcher (-S -w).
+    # Playback/window options of the scrcpy client have no meaning here (phonectl-client has its own adaptive audio
+    # buffer and window handling): skip them, so one config works with both clients.
+    $scrcpyClientOnly = @('--audio-buffer', '--video-buffer', '--display-buffer', '--render-driver', '--print-fps',
+        '--no-mipmaps', '--always-on-top', '--fullscreen', '-f', '--window-title', '--window-x', '--window-y',
+        '--window-width', '--window-height', '--window-borderless')
+    $ignored = @()
+    $names = @{ '--video-codec' = 'video_codec'; '--video-bit-rate' = 'video_bit_rate';
+        '--audio-bit-rate' = 'audio_bit_rate'; '--max-size' = 'max_size'; '--max-fps' = 'max_fps' }
+    for ($i = 0; $i -lt $ScrcpyArgs.Count; $i++) {
+        $parts = $ScrcpyArgs[$i] -split '=', 2
+        $name = $parts[0]
+        if ($name -cin @('-S', '--turn-screen-off', '-w', '--stay-awake', '--no-audio', '--no-control')) {
+            if ($parts.Count -ne 1) { throw "Flag does not take a value: $name" }
+            switch -CaseSensitive ($name) {
+                '--no-audio' { $options['audio'] = 'false'; if ($clientArgs -cnotcontains '--no-audio') { $clientArgs += '--no-audio' } }
+                '--no-control' { $options['control'] = 'false'; if ($clientArgs -cnotcontains '--no-control') { $clientArgs += '--no-control' } }
+                # Screen power is a client control message; there is no turn_screen_off server option.
+            }
+            continue
+        }
+        if ($name -cin $scrcpyClientOnly) {
+            $ignored += $name
+            # A value given as a separate argument belongs to the skipped option.
+            if ($parts.Count -eq 1 -and $name -cnotin @('--print-fps', '--no-mipmaps', '--always-on-top', '--fullscreen', '-f',
+                    '--window-borderless') -and $i + 1 -lt $ScrcpyArgs.Count) { $i++ }
+            continue
+        }
+        if (-not $names.ContainsKey($name) -or $name -cnotin @($names.Keys)) {
+            throw "Unsupported scrcpyArgs option for client=phonectl: $name"
+        }
+        if ($parts.Count -eq 2) { $value = $parts[1] }
+        else {
+            $i++
+            if ($i -ge $ScrcpyArgs.Count) { throw "Missing value for $name" }
+            $value = $ScrcpyArgs[$i]
+        }
+        switch ($name) {
+            '--video-codec' {
+                if ($value -cnotin @('h264', 'h265')) { throw 'phonectl supports video codecs h264 and h265.' }
+            }
+            { $_ -in @('--video-bit-rate', '--audio-bit-rate') } {
+                if ($value -notmatch '^(\d+)([kKmM]?)$') { throw "Invalid bitrate: $value" }
+                $multiplier = switch ($Matches[2].ToUpperInvariant()) { 'K' { 1000L }; 'M' { 1000000L }; default { 1L } }
+                $rate = [decimal]$Matches[1] * $multiplier
+                if ($rate -le 0 -or $rate -gt [int]::MaxValue) { throw "Bitrate out of range: $value" }
+                $value = ([int]$rate).ToString([Globalization.CultureInfo]::InvariantCulture)
+            }
+            '--max-size' {
+                $size = 0
+                if ($value -notmatch '^\d+$' -or -not [int]::TryParse($value, [ref]$size)) { throw "Invalid max-size: $value" }
+                $value = $size.ToString([Globalization.CultureInfo]::InvariantCulture)
+            }
+            '--max-fps' {
+                $fps = 0.0
+                if ($value -notmatch '^\d+(\.\d+)?$' -or -not [double]::TryParse($value,
+                    [Globalization.NumberStyles]::AllowDecimalPoint, [Globalization.CultureInfo]::InvariantCulture, [ref]$fps) -or
+                    $fps -gt [float]::MaxValue) { throw "Invalid max-fps: $value" }
+            }
+        }
+        $options[$names[$name]] = $value
+    }
+    if ($options.Contains('control') -and $options['control'] -eq 'false') {
+        $clientArgs = @($clientArgs | Where-Object { $_ -cne '--turn-screen-off' })
+    }
+    [pscustomobject]@{ ServerArgs = @($options.GetEnumerator() | ForEach-Object { "$($_.Key)=$($_.Value)" }); ClientArgs = $clientArgs;
+        Ignored = $ignored }
 }
 
 function Get-PhoneCtlTransport {
@@ -182,4 +262,4 @@ function ConvertTo-WindowsCommandLineArgument {
     return '"' + $escaped + '"'
 }
 
-Export-ModuleMember -Function ConvertFrom-AdbDevices, ConvertFrom-AdbMdnsServices, Select-AdbMdnsCandidates, Get-UniqueAdbPhones, Test-AdbServerPushRequired, ConvertTo-WindowsCommandLineArgument, Test-AdbEndpoint, Merge-PhoneCtlConfig, Merge-PhoneCtlScrcpyArgs, Get-PhoneCtlTransport, ConvertFrom-AdbWlanAddress, ConvertFrom-ScrcpyVersion, Test-ScrcpyForkCompatible, ConvertFrom-RelayReadyLine
+Export-ModuleMember -Function ConvertFrom-AdbDevices, ConvertFrom-AdbMdnsServices, Select-AdbMdnsCandidates, Get-UniqueAdbPhones, Test-AdbServerPushRequired, ConvertTo-WindowsCommandLineArgument, Test-AdbEndpoint, Merge-PhoneCtlConfig, Merge-PhoneCtlScrcpyArgs, Get-PhoneCtlTransport, ConvertFrom-AdbWlanAddress, ConvertFrom-ScrcpyVersion, Test-ScrcpyForkCompatible, ConvertFrom-RelayReadyLine, ConvertTo-PhoneCtlClientOptions

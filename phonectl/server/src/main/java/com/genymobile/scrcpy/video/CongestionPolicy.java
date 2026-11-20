@@ -146,6 +146,21 @@ public final class CongestionPolicy {
         return 3L * budgetMs;
     }
 
+    /** End-to-end feedback uses the same mild/severe recovery paths as local congestion. */
+    public synchronized void onDeliveryDelay(long delayMs, long now) {
+        if (delayMs > severeMs()) {
+            if (now - lastCongestion >= 500) {
+                congested(now, "ACK delivery median=" + delayMs + "ms");
+            }
+        } else if (delayMs > budgetMs) {
+            slowDown(now, "ACK delivery median=" + delayMs + "ms");
+        }
+    }
+
+    public synchronized long feedbackBudgetBytes() {
+        return (long) bitrate * budgetMs / 8000;
+    }
+
     private void slowDown(long now, String reason) {
         if (now - lastDecrease < 500) {
             return;

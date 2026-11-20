@@ -6,10 +6,10 @@ Xem và điều khiển điện thoại Android từ laptop Windows qua LAN, ch�
 
 | Thư mục | Vai trò | Trạng thái |
 | --- | --- | --- |
-| [launcher/](launcher/) | Launcher PowerShell: dò máy qua mDNS, `adb connect`, cấp phát phiên LAN TLS hoặc chạy đường hầm ADB, tự nối lại | Giai đoạn 1 & 3 |
+| [launcher/](launcher/) | Launcher PowerShell: dò máy qua mDNS, `adb connect`, cấp phát phiên LAN TLS hoặc chạy đường hầm ADB, chọn scrcpy/client C++, tự nối lại | Giai đoạn 1, 3 & 4 |
 | [adbkeeper/](adbkeeper/) | App Android không giao diện (Kotlin), tự bật lại Wireless debugging sau khi khởi động lại hoặc rớt Wi-Fi | Giai đoạn 2 |
 | [relay/](relay/) | Relay C# (.NET Framework 4.8.1): sinh chứng chỉ/token phiên, lắng nghe loopback và chuyển tiếp mỗi luồng qua TLS 1.2 có pin chứng chỉ | Giai đoạn 3 |
-| [server/](server/) | Fork `scrcpy-server` 5.0.1: nhận kết nối TLS 1.2 trực tiếp qua LAN cho video/audio/control và điều khiển nghẽn video | Giai đoạn 3 |
+| [server/](server/) | Fork `scrcpy-server` 5.0.1: LAN TLS cho video/audio/control, điều khiển nghẽn video theo hàng đợi và ACK từ client riêng | Giai đoạn 3 & 4 |
 | [tools/](tools/) | `fetch-platform-tools.ps1` chép `adb.exe` vào `vendor/`; `setup-phone.ps1` cài `adbkeeper` và cấp quyền | |
 
 ## Thiết lập một lần
@@ -31,6 +31,13 @@ Hằng ngày, click shortcut **phonectl** ở Desktop hoặc Start Menu. Launche
 
 Serial vật lý (`ro.serialno`) được lưu trong `%LOCALAPPDATA%\phonectl\config.json` để chỉ kết nối đúng máy. Config hỗ trợ `"transport": "lan"` (mặc định: truyền thẳng qua LAN TLS 1.2 khi có `server\build\scrcpy-server` và `scrcpy --version` là `5.0.1`, lệch phiên bản hoặc thiếu file thì cảnh báo và dùng server gốc) hoặc `"adb"` (dùng đường hầm ADB và server gốc), cùng tùy chọn `"scrcpyArgs": ["--no-audio"]` được ghép trước `-ScrcpyArgs`. Chi tiết xem [launcher/README.md](launcher/README.md) và [server/DESIGN.md](server/DESIGN.md).
 
+Config `"client": "scrcpy"` là mặc định. Chọn `"client": "phonectl"` để launcher
+tự push server fork (bỏ qua khi SHA-256 trùng), giữ `adb shell app_process` chạy và
+mở `client/build/phonectl-client.exe` qua cùng relay/phiên LAN. Cần build client
+bằng `client/build.ps1` và server bằng `server/build.ps1`; thiếu client exe thì cảnh
+báo rồi dùng scrcpy. Nhánh này luôn dùng LAN, không yêu cầu cài scrcpy khi client
+riêng có sẵn. Các tham số hỗ trợ và ví dụ config ở [launcher/README.md](launcher/README.md).
+
 ## Xử lý sự cố
 
 - Âm thanh đôi lúc đứt trên mạng chập chờn: tăng bộ đệm âm thanh phía client, ví dụ thêm `"--audio-buffer=200"` vào `scrcpyArgs` (mặc định của scrcpy là 50 ms; đánh đổi: tiếng trễ hơn hình khoảng 0,15 s).
@@ -43,7 +50,7 @@ Serial vật lý (`ro.serialno`) được lưu trong `%LOCALAPPDATA%\phonectl\co
 
 ## Kiểm thử
 
-- Server fork: `powershell -NoProfile -ExecutionPolicy Bypass -File server\build.ps1` build `server\build\scrcpy-server`; `powershell -NoProfile -ExecutionPolicy Bypass -File server\test\run-tests.ps1` kiểm tra chính sách nghẽn video (bỏ khung chờ IDR, giới hạn xin sync frame, AIMD bitrate) bằng Java trên máy tính.
+- Server fork: `powershell -NoProfile -ExecutionPolicy Bypass -File server\build.ps1` build `server\build\scrcpy-server`; `powershell -NoProfile -ExecutionPolicy Bypass -File server\test\run-tests.ps1` kiểm tra chính sách nghẽn video, ACK 16 byte big-endian, offset metadata/header/payload, trung vị độ trễ, timeout, dữ liệu lỗi và gating ở thread gửi bằng `javac` + `java` trên máy tính, không cần Android.
 - Relay TLS (C#): `powershell -NoProfile -ExecutionPolicy Bypass -File relay\tests\run-tests.ps1` build `phonectl-relay.exe`, chạy fake TLS server trong tiến trình để kiểm tra PFX 3DES/SHA1, pin chứng chỉ, token + thứ tự role 0/1/2, retry role 0 và đóng toàn phiên.
 - Launcher/installer: `powershell -NoProfile -ExecutionPolicy Bypass -File launcher\tests\run-tests.ps1` kiểm tra parser, ghép config, phiên LAN/relay, pairing và luồng cài giả lập, mutex/log/process; không cần điện thoại.
 - adbkeeper: `cd adbkeeper; .\gradlew.bat assembleDebug`.
@@ -53,7 +60,7 @@ Serial vật lý (`ro.serialno`) được lưu trong `%LOCALAPPDATA%\phonectl\co
 1. **Launcher + scrcpy** (đã làm): `adb start-server`, chờ adb tự kết nối qua mDNS (`_adb-tls-connect`). Nếu không thấy máy thì đọc `adb mdns services` rồi `adb connect`. Sau đó chạy `scrcpy -s <id> -S -w`. scrcpy thoát mã 0 (người dùng đóng cửa sổ) thì launcher thoát. Mã khác thì kết nối lại, có backoff.
 2. **adbkeeper** (đã làm): khi khởi động lại hoặc có lại Wi-Fi, app ghi `adb_wifi_enabled=1` và `stay_on_while_plugged_in=7`.
 3. **Server fork scrcpy 5.0.1 + LAN TLS relay** (đã làm, xem [server/DESIGN.md](server/DESIGN.md)): `phonectl-relay.exe` sinh khóa EC P-256 (hoặc RSA-2048), chứng chỉ tự ký PKCS#12 (3DES/SHA1) và token 32 byte cho mỗi phiên; launcher đẩy file phiên lên `/data/local/tmp/phonectl-session` (`chmod 600`) rồi chạy client scrcpy 5.0.1 gốc qua `SCRCPY_SERVER_PATH` và cổng loopback của relay. Mỗi luồng video/audio/control đi trên một kết nối TCP+TLS 1.2 riêng qua Wi-Fi kèm điều khiển nghẽn video để giữ âm thanh liền mạch.
-4. **Client C++ riêng** (chưa làm): FFmpeg + D3D11VA, render bằng SDL2, thay cho scrcpy. Launcher đã chừa sẵn các bước push `server.jar` (bỏ qua nếu hash trùng), `adb forward tcp:27183 localabstract:phonectl` và giữ process `adb shell`.
+4. **Client C++ riêng** (server/launcher đã triển khai; client xem [client/DESIGN.md](client/DESIGN.md)): launcher chọn qua `"client":"phonectl"`, tự chạy server `5.0.1` với `scid` ngẫu nhiên, rồi chạy client qua cổng relay. Server đọc ACK trên chiều ngược socket video, đếm mọi byte sau dummy (gồm metadata/header), lấy trung vị trượt 9 mẫu ACK để giảm bitrate khi trễ > `vlat`, bỏ khung/chờ IDR khi > 3 × `vlat`. Mỗi mẫu ACK dùng độ trễ lớn nhất của các gói vừa được xác nhận. Gating giữ dữ liệu chưa ACK trong ngân sách bitrate × `vlat` trước khi lấy gói tiếp; ACK thiếu/ngừng 2 giây thì quay về hành vi giai đoạn 3, ACK lỗi chỉ tắt feedback. Thống kê ACK/audio buffer được ghi tối đa một lần mỗi 5 giây. Chưa kiểm chứng luồng tích hợp với điện thoại thật.
 
 ## Giới hạn đã biết
 
