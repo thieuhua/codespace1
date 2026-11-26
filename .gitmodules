@@ -7,3 +7,7 @@
 [submodule "IoT-chuong-trai-thong-minh"]
 	path = IoT-chuong-trai-thong-minh
 	url = https://github.com/thieuhua/IoT-chuong-trai-thong-minh.git
+[submodule "GraphPlotter"]
+	path = GraphPlotter
+	url = git@github.com:thieuhua/GraphPlotter.git
+	branch = codex/c2
