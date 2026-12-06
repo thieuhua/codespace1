@@ -10,6 +10,7 @@ Xem và điều khiển điện thoại Android từ laptop Windows qua LAN, ch�
 | [adbkeeper/](adbkeeper/) | App Android không giao diện (Kotlin), tự bật lại Wireless debugging sau khi khởi động lại hoặc rớt Wi-Fi | Giai đoạn 2 |
 | [relay/](relay/) | Relay C# (.NET Framework 4.8.1): sinh chứng chỉ/token phiên, lắng nghe loopback và chuyển tiếp mỗi luồng qua TLS 1.2 có pin chứng chỉ | Giai đoạn 3 |
 | [server/](server/) | Fork `scrcpy-server` 5.0.1: LAN TLS cho video/audio/control, điều khiển nghẽn video theo hàng đợi và ACK từ client riêng | Giai đoạn 3 & 4 |
+| [client/](client/) | Client C++ `phonectl-client.exe` (FFmpeg D3D11VA + SDL2): hình, âm thanh có bộ đệm co giãn, chuột/bàn phím, gửi ACK về server | Giai đoạn 4 |
 | [tools/](tools/) | `fetch-platform-tools.ps1` chép `adb.exe` vào `vendor/`; `setup-phone.ps1` cài `adbkeeper` và cấp quyền | |
 
 ## Thiết lập một lần
@@ -50,6 +51,7 @@ riêng có sẵn. Các tham số hỗ trợ và ví dụ config ở [launcher/RE
 
 ## Kiểm thử
 
+- Client C++: `powershell -NoProfile -ExecutionPolicy Bypass -File client\build.ps1` build `client\build\phonectl-client.exe` (cần MSYS2 ucrt64 với FFmpeg và SDL2); `powershell -NoProfile -ExecutionPolicy Bypass -File client\tests\run-tests.ps1` chạy test parser, mã hoá control message, ACK, bộ đệm âm thanh và thử vòng kín H.264/H.265/Opus.
 - Server fork: `powershell -NoProfile -ExecutionPolicy Bypass -File server\build.ps1` build `server\build\scrcpy-server`; `powershell -NoProfile -ExecutionPolicy Bypass -File server\test\run-tests.ps1` kiểm tra chính sách nghẽn video, ACK 16 byte big-endian, offset metadata/header/payload, trung vị độ trễ, timeout, dữ liệu lỗi và gating ở thread gửi bằng `javac` + `java` trên máy tính, không cần Android.
 - Relay TLS (C#): `powershell -NoProfile -ExecutionPolicy Bypass -File relay\tests\run-tests.ps1` build `phonectl-relay.exe`, chạy fake TLS server trong tiến trình để kiểm tra PFX 3DES/SHA1, pin chứng chỉ, token + thứ tự role 0/1/2, retry role 0 và đóng toàn phiên.
 - Launcher/installer: `powershell -NoProfile -ExecutionPolicy Bypass -File launcher\tests\run-tests.ps1` kiểm tra parser, ghép config, phiên LAN/relay, pairing và luồng cài giả lập, mutex/log/process; không cần điện thoại.
@@ -60,7 +62,23 @@ riêng có sẵn. Các tham số hỗ trợ và ví dụ config ở [launcher/RE
 1. **Launcher + scrcpy** (đã làm): `adb start-server`, chờ adb tự kết nối qua mDNS (`_adb-tls-connect`). Nếu không thấy máy thì đọc `adb mdns services` rồi `adb connect`. Sau đó chạy `scrcpy -s <id> -S -w`. scrcpy thoát mã 0 (người dùng đóng cửa sổ) thì launcher thoát. Mã khác thì kết nối lại, có backoff.
 2. **adbkeeper** (đã làm): khi khởi động lại hoặc có lại Wi-Fi, app ghi `adb_wifi_enabled=1` và `stay_on_while_plugged_in=7`.
 3. **Server fork scrcpy 5.0.1 + LAN TLS relay** (đã làm, xem [server/DESIGN.md](server/DESIGN.md)): `phonectl-relay.exe` sinh khóa EC P-256 (hoặc RSA-2048), chứng chỉ tự ký PKCS#12 (3DES/SHA1) và token 32 byte cho mỗi phiên; launcher đẩy file phiên lên `/data/local/tmp/phonectl-session` (`chmod 600`) rồi chạy client scrcpy 5.0.1 gốc qua `SCRCPY_SERVER_PATH` và cổng loopback của relay. Mỗi luồng video/audio/control đi trên một kết nối TCP+TLS 1.2 riêng qua Wi-Fi kèm điều khiển nghẽn video để giữ âm thanh liền mạch.
-4. **Client C++ riêng** (server/launcher đã triển khai; client xem [client/DESIGN.md](client/DESIGN.md)): launcher chọn qua `"client":"phonectl"`, tự chạy server `5.0.1` với `scid` ngẫu nhiên, rồi chạy client qua cổng relay. Server đọc ACK trên chiều ngược socket video, đếm mọi byte sau dummy (gồm metadata/header), lấy trung vị trượt 9 mẫu ACK để giảm bitrate khi trễ > `vlat`, bỏ khung/chờ IDR khi > 3 × `vlat`. Mỗi mẫu ACK dùng độ trễ lớn nhất của các gói vừa được xác nhận. Gating giữ dữ liệu chưa ACK trong ngân sách bitrate × `vlat` trước khi lấy gói tiếp; ACK thiếu/ngừng 2 giây thì quay về hành vi giai đoạn 3, ACK lỗi chỉ tắt feedback. Thống kê ACK/audio buffer được ghi tối đa một lần mỗi 5 giây. Chưa kiểm chứng luồng tích hợp với điện thoại thật.
+4. **Client C++ riêng** (server/launcher đã triển khai; client xem [client/DESIGN.md](client/DESIGN.md)): launcher chọn qua `"client":"phonectl"`, tự chạy server `5.0.1` với `scid` ngẫu nhiên, rồi chạy client qua cổng relay. Server đọc ACK trên chiều ngược socket video, đếm mọi byte sau dummy (gồm metadata/header), lấy trung vị trượt 9 mẫu ACK để giảm bitrate khi trễ > `vlat`, bỏ khung/chờ IDR khi > 3 × `vlat`. Mỗi mẫu ACK dùng độ trễ lớn nhất của các gói vừa được xác nhận. Gating giữ dữ liệu chưa ACK trong ngân sách bitrate × `vlat` trước khi lấy gói tiếp; ACK thiếu/ngừng 2 giây thì quay về hành vi giai đoạn 3, ACK lỗi chỉ tắt feedback. Thống kê ACK/audio buffer được ghi tối đa một lần mỗi 5 giây. Đã chạy đầu-cuối trên điện thoại thật (Xiaomi, Android 15): giải mã D3D11VA, ACK hoạt động, độ trễ giao nhận trung vị 17–64 ms trên Wi-Fi 5 GHz.
+
+## Gỡ adbkeeper
+
+```powershell
+vendor\platform-tools\adb.exe uninstall com.phonectl.adbkeeper
+vendor\platform-tools\adb.exe shell settings put global stay_on_while_plugged_in 0
+```
+
+Gỡ rồi thì sau mỗi lần khởi động lại hoặc rớt Wi-Fi phải bật lại Wireless debugging bằng tay; chạy lại `install.cmd` sẽ cài lại app.
+
+## Trạng thái (06/12/2026)
+
+- Giai đoạn 1–4 đã xong và đã chạy trên điện thoại thật. Client mặc định vẫn là `scrcpy`; đặt `"client": "phonectl"` trong config để dùng client C++.
+- Chưa kiểm chứng trên điện thoại: bản sửa cuối của client (cắt bộ đệm âm thanh lúc khởi động, thử lại kết nối đầu) và của server (bỏ mẫu ACK lúc khởi động, fallback chỉ khi còn dữ liệu đang bay).
+- Trên hotspot 2.4 GHz hình vẫn trễ nhẹ và tiếng thỉnh thoảng đứt: giới hạn của đường truyền; dùng Wi-Fi 5 GHz chung một mạng cho trải nghiệm mượt.
+- Việc có thể làm tiếp: render zero-copy D3D11, clipboard hai chiều, đưa client thành mặc định sau khi so A/B với scrcpy.
 
 ## Giới hạn đã biết
 
