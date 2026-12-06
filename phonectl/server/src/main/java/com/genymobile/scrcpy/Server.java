@@ -155,7 +155,7 @@ public final class Server {
                 }
                 SurfaceEncoder surfaceEncoder = new SurfaceEncoder(surfaceCapture, videoStreamer, options, connection.getVideoLatencyMs(),
                         connection.getVideoMinBitrate(), connection::logVideoSocketStats, connection::abortVideo,
-                        connection.getVideoBacklogProbe());
+                        connection.getVideoBacklogProbe(), connection.getVideoFeedback());
                 asyncProcessors.add(surfaceEncoder);
 
                 if (controller != null) {

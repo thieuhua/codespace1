@@ -4,6 +4,8 @@ package com.genymobile.scrcpy.device;
 import com.genymobile.scrcpy.control.ControlChannel;
 import com.genymobile.scrcpy.util.Ln;
 import com.genymobile.scrcpy.util.StringUtils;
+import com.genymobile.scrcpy.video.VideoFeedback;
+import com.genymobile.scrcpy.video.VideoSender;
 
 import android.net.LocalServerSocket;
 import android.net.LocalSocket;
@@ -12,6 +14,7 @@ import android.net.LocalSocketAddress;
 import java.io.Closeable;
 import java.io.File;
 import java.io.IOException;
+import java.io.InputStream;
 import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 
@@ -28,6 +31,9 @@ public final class DesktopConnection implements Closeable {
     private final StreamSocket controlSocket;
     private final ControlChannel controlChannel;
     private final SocketDiagnostics diagnostics;
+    private final VideoFeedback videoFeedback;
+    private final OutputStream videoOutput;
+    private final Thread ackReader;
     private int videoLatencyMs = 100;
     private int videoMinBitrate = 1_000_000;
 
@@ -38,6 +44,26 @@ public final class DesktopConnection implements Closeable {
 
         controlChannel = controlSocket != null ? new ControlChannel(controlSocket.input(), controlSocket.output()) : null;
         diagnostics = videoSocket != null ? new SocketDiagnostics(videoSocket) : null;
+        videoFeedback = videoSocket != null ? new VideoFeedback(VideoSender.now()) : null;
+        videoOutput = videoSocket != null ? videoFeedback.wrap(videoSocket.output(), VideoSender::now) : null;
+        if (videoSocket != null) {
+            InputStream input = videoSocket.input();
+            ackReader = new Thread(() -> {
+                try {
+                    while (videoFeedback.readAck(input, VideoSender::now)) {
+                        // ACK input is optional and never owns the transport lifecycle.
+                    }
+                    Ln.w("Video feedback disabled: malformed ACK");
+                } catch (IOException e) {
+                    videoFeedback.disable();
+                    Ln.d("Video feedback stopped (" + e.getClass().getSimpleName() + ")");
+                }
+            }, "video-ack-reader");
+            ackReader.setDaemon(true);
+            ackReader.start();
+        } else {
+            ackReader = null;
+        }
     }
 
     private static StreamSocket connect(String abstractName) throws IOException {
@@ -180,6 +206,13 @@ public final class DesktopConnection implements Closeable {
                 }
             }
         }
+        if (ackReader != null) {
+            try {
+                ackReader.join(2000);
+            } catch (InterruptedException e) {
+                Thread.currentThread().interrupt();
+            }
+        }
         if (failure != null) {
             throw failure;
         }
@@ -193,11 +226,15 @@ public final class DesktopConnection implements Closeable {
         System.arraycopy(deviceNameBytes, 0, buffer, 0, len);
         // byte[] are always 0-initialized in java, no need to set '\0' explicitly
 
-        getFirstSocket().output().write(buffer);
+        (videoOutput != null ? videoOutput : getFirstSocket().output()).write(buffer);
     }
 
     public OutputStream getVideoOutput() throws IOException {
-        return videoSocket.output();
+        return videoOutput;
+    }
+
+    public VideoFeedback getVideoFeedback() {
+        return videoFeedback;
     }
 
     public OutputStream getAudioOutput() throws IOException {

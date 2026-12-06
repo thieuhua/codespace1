@@ -1033,6 +1033,225 @@ Test-Case 'companion relay death stops scrcpy and returns nonzero for reconnect'
     }
 }
 
+Test-Case 'phase 4 config: scrcpy default, phonectl accepted, invalid client rejected and serial merge preserves choice' {
+    Assert-Equal (Merge-PhoneCtlConfig $null).client 'scrcpy'
+    $config = Get-Content (Join-Path $fixtures 'phonectl-config.json') -Raw | ConvertFrom-Json
+    Assert-Equal (Merge-PhoneCtlConfig $config -Serial 'NEW').client 'phonectl'
+    foreach ($bad in @('{"client":"native"}', '{"client":"PHONECTL"}', '{"client":null}', '{"client":1}', '{"client":[]}')) {
+        $threw = $false
+        try { [void](Merge-PhoneCtlConfig ($bad | ConvertFrom-Json)) } catch { $threw = $true }
+        Assert-True $threw "Bad client accepted: $bad"
+    }
+}
+
+Test-Case 'phase 4 options: exact server names, decimal K/M bitrates, equals/split values and client flags' {
+    $config = Get-Content (Join-Path $fixtures 'phonectl-config.json') -Raw | ConvertFrom-Json
+    $options = ConvertTo-PhoneCtlClientOptions $config.scrcpyArgs
+    Assert-Equal ($options.ServerArgs -join '|') 'tunnel_forward=true|stay_awake=true|video_codec=h265|video_bit_rate=8000000|max_size=1920|max_fps=59.94|audio_bit_rate=128000|audio=false'
+    Assert-Equal ($options.ClientArgs -join '|') '--turn-screen-off|--no-audio'
+    $overridden = ConvertTo-PhoneCtlClientOptions @('--video-bit-rate=4m', '--video-bit-rate', '1200k', '--max-size=0', '--max-fps=0')
+    Assert-True ($overridden.ServerArgs -contains 'video_bit_rate=1200000')
+    Assert-True ($overridden.ServerArgs -contains 'max_size=0')
+    $noControl = ConvertTo-PhoneCtlClientOptions @('--no-control')
+    Assert-True ($noControl.ServerArgs -contains 'control=false')
+    Assert-Equal ($noControl.ClientArgs -join '|') '--no-control'
+    # Every generated key must exist in the real server parser.
+    $source = Get-Content (Join-Path (Split-Path -Parent (Split-Path -Parent $PSScriptRoot)) 'server\src\main\java\com\genymobile\scrcpy\Options.java') -Raw
+    foreach ($argument in $options.ServerArgs) {
+        $key = ($argument -split '=', 2)[0]
+        Assert-True ($source.Contains('case "' + $key + '":')) "Unknown server key: $key"
+    }
+    foreach ($bad in @(@('--video-bit-rate'), @('--video-bit-rate=0'), @('--video-bit-rate=999999M'),
+        @('--video-bit-rate=8M;id'), @('--max-size=-1'), @('--max-fps=NaN'), @('--max-fps=1,5'),
+        @('--video-codec=av1'), @('--no-audio=true'), @('--tunnel-port=42'), @('--record=x.mp4'))) {
+        $threw = $false
+        try { [void](ConvertTo-PhoneCtlClientOptions -ScrcpyArgs $bad) } catch { $threw = $true }
+        Assert-True $threw "Bad option accepted: $bad"
+    }
+    $mixed = ConvertTo-PhoneCtlClientOptions @('--audio-buffer=200', '--video-bit-rate=8M', '--video-buffer', '50', '--print-fps')
+    Assert-Equal (@($mixed.Ignored) -join ',') '--audio-buffer,--video-buffer,--print-fps'
+    Assert-True (@($mixed.ServerArgs) -contains 'video_bit_rate=8000000') 'Supported option kept next to skipped ones'
+}
+
+Test-Case 'phase 4 server: sha256 cache skips push, hash failure pushes, push errors fail, no adb forward' {
+    $state = @{ Calls = New-Object System.Collections.Generic.List[string]; HashExit = 0; PushExit = 0; RemoteHash = ('a' * 64) }
+    function Get-FileHash { param($LiteralPath, $Algorithm); Assert-Equal $Algorithm 'SHA256'; [pscustomobject]@{ Hash = ('A' * 64) } }
+    function Invoke-Adb {
+        param($AdbPath, $Arguments, $TimeoutSeconds)
+        $state.Calls.Add($Arguments -join '|')
+        if ($Arguments[2] -eq 'shell') { return New-AdbResult ($state.RemoteHash + '  /data/local/tmp/phonectl-server.jar') $state.HashExit }
+        if ($Arguments[2] -eq 'push') { return New-AdbResult '' $state.PushExit }
+        throw 'Unexpected ADB command'
+    }
+    Sync-PhoneCtlServer 'adb' 'phone' 'jar'
+    Assert-Equal $state.Calls.Count 1
+    $state.HashExit = 1
+    Sync-PhoneCtlServer 'adb' 'phone' 'jar'
+    Assert-Equal $state.Calls[2] '-s|phone|push|jar|/data/local/tmp/phonectl-server.jar'
+    $state.HashExit = 0; $state.RemoteHash = ('b' * 64); $state.PushExit = 1
+    $threw = $false
+    try { Sync-PhoneCtlServer 'adb' 'phone' 'jar' } catch { $threw = $_.Exception.Message -like 'Push phonectl-server.jar failed:*' }
+    Assert-True $threw
+    Assert-True (-not (($state.Calls -join '|') -match 'forward'))
+}
+
+Test-Case 'phase 4 server: foreground scrcpy 5.0.1 entry point, positive random scid and capture output' {
+    $scids = @(1..10 | ForEach-Object { Get-RandomScid })
+    foreach ($scid in $scids) { Assert-True ($scid -cmatch '^[0-7][0-9a-f]{7}$') }
+    Assert-True (@($scids | Select-Object -Unique).Count -gt 1)
+    function Get-RandomScid { '1234abcd' }
+    function New-LauncherProcess {
+        param($FilePath, $Arguments, [switch]$CaptureOutput)
+        Assert-Equal $FilePath 'adb'
+        Assert-True $CaptureOutput
+        Assert-Equal ($Arguments -join '|') '-s|phone|shell|CLASSPATH=/data/local/tmp/phonectl-server.jar|app_process|/|com.genymobile.scrcpy.Server|5.0.1|scid=1234abcd|tunnel_forward=true|audio=false'
+        'server-process'
+    }
+    Assert-Equal (Start-PhoneCtlServer 'adb' 'phone' @('tunnel_forward=true', 'audio=false')) 'server-process'
+}
+
+Test-Case 'phase 4 session: shared LAN provisioning, native arguments and cleanup on success, client error or startup failure' {
+    $tempDir = Join-Path $PSScriptRoot ('.test-phase4-' + [guid]::NewGuid().ToString('N'))
+    [void][IO.Directory]::CreateDirectory($tempDir)
+    $sessionFile = Join-Path $tempDir 'session'
+    $exe = Join-Path $PSHOME 'powershell.exe'
+    $state = @{ Calls = New-Object System.Collections.Generic.List[string]; ChildIds = New-Object System.Collections.Generic.List[int]; Server = $null; Relay = $null; Code = 0; Stage = '' }
+    function Get-PhoneWlanAddress { '192.168.1.42' }
+    function Get-LaptopLanAddress { '192.168.1.10' }
+    function Get-RandomLanPort { 34567 }
+    function New-LanSessionFilePath { $sessionFile }
+    function Start-LanRelay {
+        param($RelayPath, $PhoneAddress, $PhonePort, $LaptopAddress, $SessionPath)
+        Assert-Equal $PhoneAddress '192.168.1.42'; Assert-Equal $LaptopAddress '192.168.1.10'; Assert-Equal $PhonePort 34567
+        [IO.File]::WriteAllText($SessionPath, 'fixture, not a real session')
+        $state.Relay = New-LauncherProcess $exe @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 20') -CaptureOutput
+        $state.ChildIds.Add($state.Relay.Id)
+        [pscustomobject]@{ Process = $state.Relay; Port = 45678 }
+    }
+    function Stop-LanRelay { param($Relay); $state.Calls.Add('stop-relay'); Stop-LauncherProcess $Relay.Process }
+    function Invoke-Adb {
+        param($AdbPath, $Arguments, $TimeoutSeconds)
+        $state.Calls.Add($Arguments -join '|')
+        if ($state.Stage -eq 'publish' -and ($Arguments -join '|') -like '*chmod 600*') { return New-AdbResult '' 1 }
+        New-AdbResult
+    }
+    function Sync-PhoneCtlServer {
+        param($AdbPath, $DeviceId, $JarPath)
+        Assert-Equal $JarPath 'C:\proj\server\build\scrcpy-server'
+        Assert-True (-not (Test-Path -LiteralPath $sessionFile)) 'Local session must already be deleted'
+        $state.Calls.Add('sync-server')
+        if ($state.Stage -eq 'sync') { throw 'fixture sync failed' }
+    }
+    function Start-PhoneCtlServer {
+        param($AdbPath, $DeviceId, $ServerArgs)
+        Assert-True ($ServerArgs -contains 'audio=false')
+        Assert-True ($ServerArgs -contains 'video_bit_rate=2000000')
+        $state.Server = New-LauncherProcess $exe @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 20') -CaptureOutput
+        $state.ChildIds.Add($state.Server.Id)
+        $state.Calls.Add('start-server')
+        $state.Server
+    }
+    function Invoke-LauncherProcess {
+        param($FilePath, $Arguments, $TimeoutSeconds, [switch]$LogOutput, $CompanionProcesses)
+        Assert-Equal $FilePath 'C:\proj\client\build\phonectl-client.exe'
+        Assert-Equal ($Arguments -join '|') '--port|45678|--title|Fixture Phone|--turn-screen-off|--no-audio'
+        Assert-Equal $TimeoutSeconds 0; Assert-True $LogOutput
+        Assert-Equal $CompanionProcesses.Count 2
+        Assert-True (-not $CompanionProcesses[0].HasExited -and -not $CompanionProcesses[1].HasExited)
+        if ($state.Stage -eq 'client') { throw 'fixture client launch failed' }
+        New-AdbResult '' $state.Code
+    }
+    try {
+        foreach ($stage in @('', 'client', 'sync', 'publish')) {
+            foreach ($code in @(0, 7)) {
+                $state.Stage = $stage; $state.Code = $code; $state.Server = $null; $state.Relay = $null; $state.Calls.Clear(); $state.ChildIds.Clear()
+                try {
+                    $result = Invoke-LanScrcpySession -ProjectRoot 'C:\proj' -AdbPath 'adb' -DeviceId 'phone' -WindowTitle 'Fixture Phone' -Client phonectl -ScrcpyArgs @('--no-audio', '--video-bit-rate=2M')
+                    Assert-Equal $stage ''
+                    Assert-Equal $result $code
+                } catch {
+                    if (-not $stage -or $_.Exception.Message -notmatch '(fixture|Publishing phonectl-session failed)') { throw }
+                }
+                Assert-True (-not (Test-Path -LiteralPath $sessionFile))
+                Assert-True ($state.Calls -contains 'stop-relay')
+                Assert-Equal $state.Calls[$state.Calls.Count - 1] '-s|phone|shell|rm -f /data/local/tmp/phonectl-session /data/local/tmp/phonectl-session.tmp'
+                foreach ($childId in $state.ChildIds) {
+                    $alive = $false
+                    try { $child = [Diagnostics.Process]::GetProcessById($childId); $alive = -not $child.HasExited; $child.Dispose() } catch [ArgumentException] { }
+                    Assert-True (-not $alive) "Owned process $childId leaked"
+                }
+            }
+        }
+    } finally {
+        # No real secrets were written, and this directory is owned by this fixture only.
+        if (Test-Path -LiteralPath $sessionFile) { Remove-Item -LiteralPath $sessionFile }
+        [IO.Directory]::Delete($tempDir)
+    }
+}
+
+Test-Case 'phase 4 launcher: missing native exe warns and uses scrcpy, native retries nonzero and exits zero without resolving scrcpy' {
+    $state = @{ Exists = $false; Client = 'phonectl'; Calls = 0; ScrcpyResolves = 0; Delays = New-Object System.Collections.Generic.List[int]; Warnings = New-Object System.Collections.Generic.List[string] }
+    function Test-Path { param($LiteralPath, $PathType); if ($LiteralPath -like '*phonectl-client.exe') { return $state.Exists }; $true }
+    function Read-PhoneCtlConfig { [pscustomobject]@{ serial = 'PHONE123'; client = $state.Client; transport = 'lan'; scrcpyArgs = @('--max-fps=30') } }
+    function Resolve-LauncherExecutable { param($Candidates, $Name); if ($Name -eq 'scrcpy.exe') { $state.ScrcpyResolves++; if ($state.Exists) { throw 'Native client must not require scrcpy' } }; $Name }
+    function Resolve-PhoneCtlScrcpyTransport { 'adb' }
+    function Write-LauncherMessage { param($Message); $state.Warnings.Add($Message) }
+    function Invoke-Adb { param($AdbPath, $Arguments); if ($Arguments -contains 'getprop') { return New-AdbResult 'Fixture Phone' }; New-AdbResult }
+    function Wait-AdbPhones { [pscustomobject]@{ Id = 'phone'; Serial = 'PHONE123' } }
+    function Invoke-LauncherProcess { param($FilePath); Assert-Equal $FilePath 'scrcpy.exe'; New-AdbResult }
+    Assert-Equal (Invoke-PhoneCtl 'C:\proj' 'scrcpy' @()) 0
+    Assert-Equal $state.ScrcpyResolves 1
+    Assert-True (($state.Warnings -join '|') -like '*phonectl-client.exe not found*falling back to scrcpy*')
+    $state.Exists = $true
+    function Invoke-LanScrcpySession {
+        param($ProjectRoot, $AdbPath, $DeviceId, $WindowTitle, $ScrcpyArgs, $Client)
+        Assert-Equal $Client 'phonectl'; Assert-Equal $WindowTitle 'Fixture Phone'; Assert-Equal ($ScrcpyArgs -join '|') '--max-fps=30'
+        $state.Calls++
+        if ($state.Calls -eq 1) { throw 'fixture server died' }
+        if ($state.Calls -eq 2) { return 7 }
+        return 0
+    }
+    function Start-Sleep { param($Seconds); $state.Delays.Add($Seconds) }
+    Assert-Equal (Invoke-PhoneCtl 'C:\proj' 'scrcpy' @()) 0
+    Assert-Equal $state.Calls 3; Assert-Equal ($state.Delays -join '|') '2|4'; Assert-Equal $state.ScrcpyResolves 1
+}
+
+Test-Case 'phase 4 companions: either server or relay exiting zero still terminates native client for reconnect' {
+    $exe = Join-Path $PSHOME 'powershell.exe'
+    foreach ($deadIndex in @(0, 1)) {
+        $companions = @()
+        try {
+            foreach ($index in @(0, 1)) {
+                $command = if ($index -eq $deadIndex) { '[Console]::Out.WriteLine("fixture server log"); Start-Sleep -Milliseconds 300; exit 0' } else { 'Start-Sleep -Seconds 20' }
+                $companions += New-LauncherProcess $exe @('-NoProfile', '-NonInteractive', '-Command', $command) -CaptureOutput
+            }
+            $timer = [Diagnostics.Stopwatch]::StartNew()
+            $result = Invoke-LauncherProcess $exe @('-NoProfile', '-NonInteractive', '-Command', 'Start-Sleep -Seconds 20') -TimeoutSeconds 0 -CaptureOutput -CompanionProcesses $companions
+            Assert-Equal $result.ExitCode 1
+            Assert-True ($timer.Elapsed.TotalSeconds -lt 10)
+        } finally { foreach ($companion in $companions) { Stop-LauncherProcess $companion } }
+    }
+}
+
+Test-Case 'PowerShell ParseFile: all project ps1 and psm1 scripts' {
+    $project = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
+    foreach ($file in (Get-ChildItem -LiteralPath $project -Recurse -File | Where-Object { $_.Extension -in @('.ps1', '.psm1') })) {
+        $tokens = $null; $parseErrors = $null
+        [void][Management.Automation.Language.Parser]::ParseFile($file.FullName, [ref]$tokens, [ref]$parseErrors)
+        Assert-Equal $parseErrors.Count 0 "Parse error in $($file.FullName): $parseErrors"
+    }
+}
+
+Test-Case 'phase 4 normal close: client exit zero wins when socket teardown also stops companions' {
+    $exe = Join-Path $PSHOME 'powershell.exe'
+    $companion = New-LauncherProcess $exe @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -CaptureOutput
+    try {
+        [void]$companion.WaitForExit(3000)
+        $result = Invoke-LauncherProcess $exe @('-NoProfile', '-NonInteractive', '-Command', 'exit 0') -TimeoutSeconds 0 -CaptureOutput -CompanionProcesses @($companion)
+        Assert-Equal $result.ExitCode 0 'Normal client close must quit launcher'
+    } finally { Stop-LauncherProcess $companion }
+}
+
 Write-Host ("Tests: {0} passed, {1} failed" -f $script:passed, $script:failed)
 if ($script:failed -gt 0) { exit 1 }
 exit 0

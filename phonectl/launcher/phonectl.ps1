@@ -92,11 +92,22 @@ function Invoke-LauncherProcess {
         [int]$TimeoutSeconds = 8,
         [switch]$CaptureOutput,
         [switch]$LogOutput,
-        [System.Diagnostics.Process]$CompanionProcess = $null
+        [System.Diagnostics.Process]$CompanionProcess = $null,
+        [System.Diagnostics.Process[]]$CompanionProcesses = @()
     )
     $process = $null
     try {
         $process = New-LauncherProcess -FilePath $FilePath -Arguments $Arguments -CaptureOutput:($CaptureOutput -or $LogOutput)
+        $companions = @($CompanionProcesses | Where-Object { $null -ne $_ })
+        if ($null -ne $CompanionProcess) { $companions += $CompanionProcess }
+        $companionLogs = @()
+        foreach ($companion in $companions) {
+            if ($companion.StartInfo.RedirectStandardOutput) {
+                foreach ($reader in @($companion.StandardOutput, $companion.StandardError)) {
+                    $companionLogs += [pscustomobject]@{ Reader = $reader; Pending = $reader.ReadLineAsync() }
+                }
+            }
+        }
         if ($LogOutput) {
             $readers = @{ stdout = $process.StandardOutput; stderr = $process.StandardError }
             $pending = @{ stdout = $readers.stdout.ReadLineAsync(); stderr = $readers.stderr.ReadLineAsync() }
@@ -124,10 +135,24 @@ function Invoke-LauncherProcess {
                     }
                 }
             }
-            if (-not $exited -and $null -ne $CompanionProcess -and $CompanionProcess.HasExited) {
-                $exited = $process.WaitForExit(300)
-                if (-not $exited -or $CompanionProcess.ExitCode -ne 0) {
-                    return [pscustomobject]@{ ExitCode = 1; Output = ''; Error = 'Companion process exited' }
+            foreach ($entry in $companionLogs) {
+                if ($null -ne $entry.Pending -and $entry.Pending.IsCompleted) {
+                    $line = $entry.Pending.Result
+                    if ($null -eq $line) { $entry.Pending = $null }
+                    else {
+                        Write-LauncherMessage "companion: $line"
+                        $entry.Pending = $entry.Reader.ReadLineAsync()
+                    }
+                }
+            }
+            foreach ($companion in $companions) {
+                if (-not $exited -and $companion.HasExited) {
+                    # Closing the client closes its sockets before exit(0), which may stop the server/relay first.
+                    # Give it a bounded chance to report its own exit code; a live client must reconnect.
+                    $exited = $process.WaitForExit(300)
+                    if (-not $exited) {
+                        return [pscustomobject]@{ ExitCode = 1; Output = ''; Error = 'Companion process exited' }
+                    }
                 }
             }
             if (-not $exited -and $TimeoutSeconds -gt 0 -and $timer.Elapsed.TotalSeconds -ge $TimeoutSeconds) {
@@ -139,9 +164,6 @@ function Invoke-LauncherProcess {
         $output = ''; $errorText = ''
         if ($CaptureOutput -and -not $LogOutput) { $output = $stdout.Result; $errorText = $stderr.Result }
         $exitCode = $process.ExitCode
-        if ($null -ne $CompanionProcess -and $CompanionProcess.HasExited -and $CompanionProcess.ExitCode -ne 0 -and $exitCode -eq 0) {
-            $exitCode = 1
-        }
         return [pscustomobject]@{ ExitCode = $exitCode; Output = $output; Error = $errorText }
     } finally { Stop-LauncherProcess $process }
 }
@@ -392,6 +414,32 @@ function Resolve-PhoneCtlScrcpyTransport {
     return 'lan'
 }
 
+function Get-RandomScid {
+    $bytes = New-Object byte[] 4
+    $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
+    try { $rng.GetBytes($bytes) } finally { $rng.Dispose() }
+    return (([BitConverter]::ToUInt32($bytes, 0) -band 0x7fffffff).ToString('x8'))
+}
+
+function Sync-PhoneCtlServer {
+    param([string]$AdbPath, [string]$DeviceId, [string]$JarPath)
+    $remotePath = '/data/local/tmp/phonectl-server.jar'
+    $hash = (Get-FileHash -LiteralPath $JarPath -Algorithm SHA256).Hash
+    $remote = Invoke-Adb -AdbPath $AdbPath -Arguments @('-s', $DeviceId, 'shell', 'sha256sum', $remotePath)
+    if ($remote.ExitCode -ne 0 -or (Test-AdbServerPushRequired -LocalHash $hash -RemoteOutput $remote.Output)) {
+        $push = Invoke-Adb -AdbPath $AdbPath -Arguments @('-s', $DeviceId, 'push', $JarPath, $remotePath) -TimeoutSeconds 60
+        if ($push.ExitCode -ne 0) { throw "Push phonectl-server.jar failed: $($push.Error) $($push.Output)" }
+    }
+}
+
+function Start-PhoneCtlServer {
+    param([string]$AdbPath, [string]$DeviceId, [string[]]$ServerArgs)
+    # No remote backgrounding: the launcher owns this shell until the client exits.
+    New-LauncherProcess -FilePath $AdbPath -Arguments (@('-s', $DeviceId, 'shell',
+        'CLASSPATH=/data/local/tmp/phonectl-server.jar', 'app_process', '/',
+        'com.genymobile.scrcpy.Server', '5.0.1', "scid=$(Get-RandomScid)") + $ServerArgs) -CaptureOutput
+}
+
 function Invoke-LanScrcpySession {
     param(
         [string]$ProjectRoot,
@@ -399,7 +447,8 @@ function Invoke-LanScrcpySession {
         [string]$ScrcpyPath,
         [string]$DeviceId,
         [string]$WindowTitle,
-        [string[]]$ScrcpyArgs = @()
+        [string[]]$ScrcpyArgs = @(),
+        [ValidateSet('scrcpy', 'phonectl')][string]$Client = 'scrcpy'
     )
     $serverPath = Join-Path $ProjectRoot 'server\build\scrcpy-server'
     $relayPath = Join-Path $ProjectRoot 'relay\build\phonectl-relay.exe'
@@ -408,6 +457,14 @@ function Invoke-LanScrcpySession {
     $phonePort = Get-RandomLanPort
     $sessionPath = New-LanSessionFilePath
     $relay = $null
+    $serverProcess = $null
+    $clientOptions = $null
+    if ($Client -eq 'phonectl') {
+        $clientOptions = ConvertTo-PhoneCtlClientOptions -ScrcpyArgs $ScrcpyArgs
+        if (@($clientOptions.Ignored).Count -gt 0) {
+            Write-LauncherMessage "Ignoring scrcpy-only options for client=phonectl: $(@($clientOptions.Ignored) -join ', ')"
+        }
+    }
     $previousServerPath = [Environment]::GetEnvironmentVariable('SCRCPY_SERVER_PATH', 'Process')
     try {
         try {
@@ -424,6 +481,14 @@ function Invoke-LanScrcpySession {
                 Remove-Item -LiteralPath $sessionPath -Force -ErrorAction SilentlyContinue
             }
         }
+        if ($Client -eq 'phonectl') {
+            Sync-PhoneCtlServer -AdbPath $AdbPath -DeviceId $DeviceId -JarPath $serverPath
+            $serverProcess = Start-PhoneCtlServer -AdbPath $AdbPath -DeviceId $DeviceId -ServerArgs $clientOptions.ServerArgs
+            $clientPath = Join-Path $ProjectRoot 'client\build\phonectl-client.exe'
+            $session = Invoke-LauncherProcess -FilePath $clientPath -Arguments (@('--port', "$($relay.Port)", '--title', $WindowTitle) +
+                $clientOptions.ClientArgs) -TimeoutSeconds 0 -LogOutput -CompanionProcesses @($serverProcess, $relay.Process)
+            return $session.ExitCode
+        }
         [Environment]::SetEnvironmentVariable('SCRCPY_SERVER_PATH', $serverPath, 'Process')
         $arguments = @(
             '-s', $DeviceId, '-S', '-w', '--window-title', $WindowTitle,
@@ -437,13 +502,15 @@ function Invoke-LanScrcpySession {
         return $session.ExitCode
     } finally {
         [Environment]::SetEnvironmentVariable('SCRCPY_SERVER_PATH', $previousServerPath, 'Process')
-        Stop-LanRelay $relay
-        # The server deletes the session file when it starts. If scrcpy failed before that, remove it now:
-        # a leftover file would hold the keys and make the next adb-mode run wait for a LAN client.
         try {
-            [void](Invoke-Adb -AdbPath $AdbPath -Arguments @('-s', $DeviceId, 'shell',
-                "rm -f $RemoteSessionPath $RemoteSessionPath.tmp") -TimeoutSeconds 5)
-        } catch { Write-LauncherMessage "Could not remove remote session file: $($_.Exception.Message)" }
+            try { Stop-LauncherProcess $serverProcess } finally { Stop-LanRelay $relay }
+        } finally {
+            # The server normally consumes the file. Also remove it when startup or process cleanup failed.
+            try {
+                [void](Invoke-Adb -AdbPath $AdbPath -Arguments @('-s', $DeviceId, 'shell',
+                    "rm -f $RemoteSessionPath $RemoteSessionPath.tmp") -TimeoutSeconds 5)
+            } catch { Write-LauncherMessage "Could not remove remote session file: $($_.Exception.Message)" }
+        }
     }
 }
 
@@ -459,18 +526,30 @@ function Invoke-PhoneCtl {
     $adbPath = Resolve-LauncherExecutable -Candidates $adbCandidates -Name 'adb.exe'
     if (-not $adbPath) { throw 'adb.exe not found. Run tools\fetch-platform-tools.ps1 or add Android platform-tools to PATH.' }
     $scrcpyPath = $null
-    if ($Mode -eq 'scrcpy') {
-        $scrcpyPath = Resolve-LauncherExecutable -Candidates @((Join-Path $ProjectRoot 'vendor\scrcpy\scrcpy.exe')) -Name 'scrcpy.exe'
-        if (-not $scrcpyPath) { Write-LauncherMessage 'winget install Genymobile.scrcpy'; return 1 }
-    }
     if (-not $env:LOCALAPPDATA) { throw 'LOCALAPPDATA is not set.' }
     $configPath = Join-Path $env:LOCALAPPDATA 'phonectl\config.json'
     $config = Read-PhoneCtlConfig $configPath
+    $client = (Merge-PhoneCtlConfig -Config $config).client
+    if ($client -eq 'phonectl' -and -not (Test-Path -LiteralPath (Join-Path $ProjectRoot 'client\build\phonectl-client.exe') -PathType Leaf)) {
+        Write-LauncherMessage 'WARNING: phonectl-client.exe not found; falling back to scrcpy.'
+        $client = 'scrcpy'
+    }
+    if ($Mode -eq 'scrcpy' -and $client -eq 'scrcpy') {
+        $scrcpyPath = Resolve-LauncherExecutable -Candidates @((Join-Path $ProjectRoot 'vendor\scrcpy\scrcpy.exe')) -Name 'scrcpy.exe'
+        if (-not $scrcpyPath) { Write-LauncherMessage 'winget install Genymobile.scrcpy'; return 1 }
+    }
     $serial = ''
     if (@($config.PSObject.Properties | Where-Object Name -eq 'serial').Count -gt 0) { $serial = $config.serial }
     $transport = Get-PhoneCtlTransport -Config $config
     $ScrcpyArgs = @(Merge-PhoneCtlScrcpyArgs -Config $config -ScrcpyArgs $ScrcpyArgs)
-    if ($Mode -eq 'scrcpy') {
+    if ($Mode -eq 'scrcpy' -and $client -eq 'phonectl') {
+        if ($transport -eq 'adb') { Write-LauncherMessage 'WARNING: client=phonectl uses LAN; transport=adb is ignored.' }
+        $transport = 'lan'
+        if (-not (Test-Path -LiteralPath (Join-Path $ProjectRoot 'server\build\scrcpy-server') -PathType Leaf)) {
+            throw 'Build server/build/scrcpy-server before using client=phonectl.'
+        }
+        [void](ConvertTo-PhoneCtlClientOptions -ScrcpyArgs $ScrcpyArgs)
+    } elseif ($Mode -eq 'scrcpy') {
         $transport = Resolve-PhoneCtlScrcpyTransport -ProjectRoot $ProjectRoot -ScrcpyPath $scrcpyPath -Transport $transport
     }
     $previousAdb = [Environment]::GetEnvironmentVariable('ADB', 'Process')
@@ -497,10 +576,14 @@ function Invoke-PhoneCtl {
                     $model = Invoke-Adb -AdbPath $adbPath -Arguments @('-s', $phone.Id, 'shell', 'getprop', 'ro.product.model') -TimeoutSeconds 3
                     $title = $model.Output.Trim()
                     if ($model.ExitCode -ne 0 -or -not $title) { $title = $serial }
-                    Write-LauncherMessage "Starting scrcpy ($title)."
+                    Write-LauncherMessage "Starting $client ($title)."
                     if ($transport -eq 'lan') {
                         try {
-                            $code = Invoke-LanScrcpySession -ProjectRoot $ProjectRoot -AdbPath $adbPath -ScrcpyPath $scrcpyPath -DeviceId $phone.Id -WindowTitle $title -ScrcpyArgs $ScrcpyArgs
+                            if ($client -eq 'phonectl') {
+                                $code = Invoke-LanScrcpySession -ProjectRoot $ProjectRoot -AdbPath $adbPath -DeviceId $phone.Id -WindowTitle $title -ScrcpyArgs $ScrcpyArgs -Client phonectl
+                            } else {
+                                $code = Invoke-LanScrcpySession -ProjectRoot $ProjectRoot -AdbPath $adbPath -ScrcpyPath $scrcpyPath -DeviceId $phone.Id -WindowTitle $title -ScrcpyArgs $ScrcpyArgs
+                            }
                         } catch [System.Management.Automation.PipelineStoppedException] {
                             throw
                         } catch {
@@ -511,7 +594,7 @@ function Invoke-PhoneCtl {
                         $session = Invoke-LauncherProcess -FilePath $scrcpyPath -Arguments (@('-s', $phone.Id, '-S', '-w', '--window-title', $title) + $ScrcpyArgs) -TimeoutSeconds 0 -LogOutput
                         $code = $session.ExitCode
                     }
-                    if ($code -eq 0) { Write-LauncherMessage 'scrcpy closed normally.'; return 0 }
+                    if ($code -eq 0) { Write-LauncherMessage "$client closed normally."; return 0 }
                 }
                 Write-LauncherMessage "Session ended (code $code)."
                 # A session that ran for a while was healthy: reconnect fast instead of using an old backoff.
