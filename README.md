@@ -16,6 +16,7 @@ Workspace này dùng chung cho nhiều dự án. Mỗi dự án phải nằm tro
 | [IoT Chuồng Trại Thông Minh](IoT-chuong-trai-thong-minh/) | Nền tảng thiết bị ESP32 và Mosquitto | [README](IoT-chuong-trai-thong-minh/README.md) |
 | [phonectl](phonectl/) | Điều khiển Android từ laptop Windows qua LAN bằng ADB thuần (launcher tự kết nối + app `adbkeeper`) | [README](phonectl/README.md) |
 | [Agent Delegate](agent-delegate/) | Thiết kế công cụ quản lý phiên worker qua CLI/JSON dành cho agent, dựa trên `dlg.py` | [README](agent-delegate/README.md) |
+| [GraphPlotter](GraphPlotter/) | Ứng dụng C++23 + SDL2 vẽ đồ thị từ biểu thức — submodule `thieuhua/GraphPlotter`, nhánh `codex/c2` | [README](GraphPlotter/README.md) |
 
 Khi thêm dự án, cập nhật bảng này và đặt liên kết đến `README.md` của dự án.
 
